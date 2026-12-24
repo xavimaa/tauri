@@ -21,9 +21,11 @@ use windows::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
-      CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-      HWND_MESSAGE, KillTimer, PostMessageW, RegisterClassExW, SetTimer, SetWindowLongPtrW,
-      WINDOW_EX_STYLE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+      CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+      GetWindowLongPtrW, HWND_MESSAGE, KillTimer, MSG, PM_QS_INPUT, PM_QS_PAINT, PM_REMOVE,
+      PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW,
+      TranslateMessage, WINDOW_EX_STYLE, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSEXW,
+      WS_OVERLAPPEDWINDOW,
     },
   },
   core::{PCWSTR, w},
@@ -131,6 +133,28 @@ impl PlatformPump {
 
   pub(super) fn is_timer_pending(&self) -> bool {
     self.timer_pending
+  }
+}
+
+/// Lets one waiting input message and then one waiting paint message through,
+/// at most one of each: the pump posted again at once has its message go
+/// ahead of them, starving winit's redraw and input. This is the order
+/// Chromium's `MessagePumpForUI::ProcessPumpReplacementMessage`
+/// (`base/message_loop/message_pump_win.cc`) drains them in.
+pub(super) fn yield_pending_messages() {
+  for filter in [PM_QS_INPUT, PM_QS_PAINT] {
+    let mut msg = MSG::default();
+    unsafe {
+      if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE | filter).as_bool() {
+        continue;
+      }
+      if msg.message == WM_QUIT {
+        PostQuitMessage(msg.wParam.0 as i32);
+        break;
+      }
+      let _ = TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
   }
 }
 

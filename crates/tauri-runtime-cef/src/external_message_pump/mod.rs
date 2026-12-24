@@ -28,9 +28,12 @@
 //! and event tracking on macOS). On Linux/BSD the GLib source still dispatches
 //! inside nested GLib loops (e.g. GTK menus/dialogs) for the same reason.
 
-use std::sync::{
-  Arc, Mutex,
-  atomic::{AtomicBool, Ordering},
+use std::{
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+  },
+  time::{Duration, Instant},
 };
 
 #[cfg(any(
@@ -67,6 +70,22 @@ const K_TIMER_DELAY_PLACEHOLDER: i64 = i32::MAX as i64;
 // DoWork().
 const K_MAX_TIMER_DELAY: i64 = 1000 / 30; // 30fps
 
+// CEF's `MessagePumpExternal::Run` runs `DoMessageLoopWork` for at most this
+// long (`max_time_slice = 0.01` in libcef/browser/browser_message_loop.cc) and
+// doesn't reschedule itself when work remains, so a full slice needs another
+// pump request at once or the next work waits for the 33 ms timer.
+const CEF_WORK_SLICE: Duration = Duration::from_millis(10);
+
+/// What a work slice leaves for the pump to do.
+enum Outcome {
+  /// Nothing to run at once; the timer covers later work.
+  Idle,
+  /// A call arrived while CEF was working; repost at once.
+  Reentrant,
+  /// CEF used its whole slice; repost right away.
+  Full,
+}
+
 /// Handle to the external message pump. Cloning shares the same underlying
 /// state; the backing platform resources are released when the last clone drops.
 #[derive(Clone)]
@@ -93,7 +112,7 @@ impl CefExternalPump {
   /// Explicit tick, used to drive CEF before winit's loop is running (startup)
   /// and after winit processes a batch of events. Must run on the owner thread.
   pub(crate) fn do_work(&self) {
-    self.state.do_work();
+    self.state.do_work(false);
   }
 
   /// See [`PlatformPump::destroy_chromium_work_source`]. Must run on the owner thread, once CEF is
@@ -148,7 +167,7 @@ impl PumpState {
 
     if delay_ms <= 0 {
       // Execute the work immediately.
-      self.do_work();
+      self.do_work(true);
     } else if let Ok(mut platform) = self.platform.lock() {
       // Never wait longer than the maximum allowed time.
       if delay_ms > K_MAX_TIMER_DELAY {
@@ -166,19 +185,36 @@ impl PumpState {
     if let Ok(mut platform) = self.platform.lock() {
       platform.kill_timer();
     }
-    self.do_work();
+    self.do_work(true);
   }
 
-  /// Mirrors cefclient's `DoWork`.
-  fn do_work(&self) {
-    let was_reentrant = self.perform_message_loop_work();
-    if was_reentrant {
-      // Execute the remaining work as soon as possible.
-      self.on_schedule_message_pump_work(0);
-    } else if !self.is_timer_pending() {
-      // Schedule a timer event at the maximum allowed time. This may be dropped
-      // in OnScheduleWork() if another timer event is already in-flight.
-      self.on_schedule_message_pump_work(K_TIMER_DELAY_PLACEHOLDER);
+  /// Mirrors cefclient's `DoWork`. `from_window` is set only when the work runs
+  /// from the pump's window procedure, where a full slice must let the thread's
+  /// waiting input and paint through before the next one.
+  fn do_work(&self, from_window: bool) {
+    #[cfg(not(windows))]
+    let _ = from_window;
+    match self.perform_message_loop_work() {
+      Outcome::Reentrant => {
+        // Execute the remaining work as soon as possible.
+        self.on_schedule_message_pump_work(0);
+      }
+      Outcome::Full => {
+        // Posted first: a message let through may start a modal loop, a window
+        // move or a menu, which runs the pump only from its messages.
+        self.on_schedule_message_pump_work(0);
+        #[cfg(windows)]
+        if from_window {
+          windows::yield_pending_messages();
+        }
+      }
+      Outcome::Idle => {
+        if !self.is_timer_pending() {
+          // Schedule a timer event at the maximum allowed time. This may be dropped
+          // in OnScheduleWork() if another timer event is already in-flight.
+          self.on_schedule_message_pump_work(K_TIMER_DELAY_PLACEHOLDER);
+        }
+      }
     }
   }
 
@@ -190,25 +226,34 @@ impl PumpState {
       .unwrap_or(true)
   }
 
-  /// Mirrors cefclient's `PerformMessageLoopWork`.
-  fn perform_message_loop_work(&self) -> bool {
+  /// Mirrors cefclient's `PerformMessageLoopWork`, answering whether the pump
+  /// must run again at once: a re-entrant call or a full CEF work slice.
+  fn perform_message_loop_work(&self) -> Outcome {
     if self.is_active.load(Ordering::SeqCst) {
       // When CefDoMessageLoopWork() is called there may be various callbacks
       // (such as paint and IPC messages) that result in additional calls to this
       // method. If re-entrancy is detected we must repost a request again to the
       // owner thread to ensure that the discarded call is executed in the future.
       self.reentrancy_detected.store(true, Ordering::SeqCst);
-      return false;
+      return Outcome::Idle;
     }
 
     self.reentrancy_detected.store(false, Ordering::SeqCst);
 
     self.is_active.store(true, Ordering::SeqCst);
+    let start = Instant::now();
     cef::do_message_loop_work();
+    let duration = start.elapsed();
     self.is_active.store(false, Ordering::SeqCst);
 
     // |reentrancy_detected_| may have changed due to re-entrant calls to this
     // method.
-    self.reentrancy_detected.load(Ordering::SeqCst)
+    if self.reentrancy_detected.load(Ordering::SeqCst) {
+      Outcome::Reentrant
+    } else if duration >= CEF_WORK_SLICE {
+      Outcome::Full
+    } else {
+      Outcome::Idle
+    }
   }
 }
